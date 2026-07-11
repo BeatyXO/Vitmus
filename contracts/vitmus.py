@@ -1,4 +1,4 @@
-# v0.1.0
+# v0.2.20
 # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
 
 from genlayer import *
@@ -203,6 +203,21 @@ class VitmusProtocol(gl.Contract):
     # Steps 3–5: AI Verification, Non-Deterministic Evaluation, Consensus
     # ------------------------------------------------------------------
 
+    # Cap on how many evidence URLs get fetched per verification round —
+    # bounds leader/validator gas and wall-clock work.
+    _MAX_FETCHED_EVIDENCE = 5
+    _FETCHED_CONTENT_LIMIT = 1500
+
+    def _fetch_evidence_content(self, url: str) -> str:
+        try:
+            page_text = gl.nondet.web.render(url, mode="text")
+            text = str(page_text).strip()
+            if len(text) == 0:
+                return "[fetched page was empty]"
+            return self._limit(text, self._FETCHED_CONTENT_LIMIT)
+        except Exception:
+            return "[could not fetch this URL — treat as unverifiable]"
+
     @gl.public.write
     def request_verification(self, claim_id: u256) -> str:
         cid = str(claim_id)
@@ -210,54 +225,73 @@ class VitmusProtocol(gl.Contract):
         if int(claim.get("evidence_count", 0)) == 0:
             raise gl.vm.UserError("Submit at least one piece of evidence first")
 
-        evidence_lines: typing.List[str] = []
+        evidence_records: typing.List[typing.Any] = []
         index = self.claim_evidence_index.get(cid, "")
         if index != "":
             for eid in index.split("|"):
                 raw = self.evidence.get(eid, "")
                 if raw == "":
                     continue
-                ev = self._load(raw)
+                evidence_records.append(self._load(raw))
+
+        def build_context() -> str:
+            evidence_lines: typing.List[str] = []
+            fetched_count = 0
+            for ev in evidence_records:
+                url = str(ev.get("url", ""))
+                if fetched_count < self._MAX_FETCHED_EVIDENCE:
+                    fetched_content = self._fetch_evidence_content(url)
+                    fetched_count += 1
+                else:
+                    fetched_content = "[not fetched — evidence cap reached]"
                 evidence_lines.append(
                     "- ["
                     + str(ev.get("evidence_type", ""))
                     + "] "
                     + str(ev.get("title", ""))
-                    + " | URL: "
-                    + str(ev.get("url", ""))
-                    + " | Source: "
-                    + str(ev.get("source", ""))
-                    + " | Notes: "
-                    + str(ev.get("credibility_notes", ""))
+                    + " | URL: " + url
+                    + " | Source: " + str(ev.get("source", ""))
+                    + " | Submitter notes: " + str(ev.get("credibility_notes", ""))
+                    + "\n  Fetched page content: " + fetched_content
                 )
-        evidence_block = "\n".join(evidence_lines)
+            evidence_block = "\n".join(evidence_lines)
 
-        context = (
-            "CLAIM\n"
-            + "Title: " + str(claim.get("title", "")) + "\n"
-            + "Organization: " + str(claim.get("organization", "")) + "\n"
-            + "Category: " + str(claim.get("category", "")) + "\n"
-            + "Announcement: " + str(claim.get("announcement", "")) + "\n"
-            + "Description: " + str(claim.get("description", "")) + "\n"
-            + "Claimed date: " + str(claim.get("claimed_date", "")) + "\n"
-            + "Submitter evidence summary: " + str(claim.get("evidence_summary", "")) + "\n\n"
-            + "EVIDENCE (public URLs)\n"
-            + evidence_block
-        )
+            return (
+                "CLAIM\n"
+                + "Title: " + str(claim.get("title", "")) + "\n"
+                + "Organization: " + str(claim.get("organization", "")) + "\n"
+                + "Category: " + str(claim.get("category", "")) + "\n"
+                + "Announcement: " + str(claim.get("announcement", "")) + "\n"
+                + "Description: " + str(claim.get("description", "")) + "\n"
+                + "Claimed date: " + str(claim.get("claimed_date", "")) + "\n"
+                + "Submitter evidence summary: " + str(claim.get("evidence_summary", "")) + "\n\n"
+                + "EVIDENCE (public URLs, with actual fetched page content — "
+                + "trust the fetched content over the submitter's notes when "
+                + "they disagree)\n"
+                + evidence_block
+            )
 
         # Non-comparative consensus: the leader produces the credibility
         # report; validators only judge whether it is a reasonable assessment
-        # of the claim given the evidence. This preserves non-deterministic
-        # evaluation while making agreement achievable.
+        # of the claim given the evidence. build_context() runs independently
+        # on the leader and every validator, each fetching the evidence URLs
+        # themselves, so the report is checked against real page content
+        # rather than the submitter's self-reported notes.
         consensus_raw = gl.eq_principle.prompt_non_comparative(
-            lambda: context,
+            build_context,
             task=(
                 "You are a decentralized truth-verification analyst for the Vitmus "
                 "Protocol. Evaluate the public claim in the input strictly against "
-                "the listed publicly available evidence. Do not assume facts not in "
-                "evidence. Assess evidence authenticity, source credibility, claim "
-                "consistency, contradictions, supporting evidence, missing evidence, "
-                "and public availability. Return ONLY valid JSON — no markdown "
+                "the listed publicly available evidence. Each evidence item includes "
+                "the submitter's notes AND the actual fetched page content — the "
+                "fetched content is ground truth; if the submitter's notes describe "
+                "something the fetched content does not support or contradicts, treat "
+                "that evidence as unreliable or contradicting rather than trusting the "
+                "notes. If a page could not be fetched, treat that item as unverifiable "
+                "and weigh it accordingly. Do not assume facts not in evidence. Assess "
+                "evidence authenticity, source credibility, claim consistency, "
+                "contradictions, supporting evidence, missing evidence, and public "
+                "availability. Return ONLY valid JSON — no markdown "
                 "fences, no explanation outside the JSON.\n\n"
                 "Return exactly this structure:\n"
                 '{"verification_status":"Partially Verified","credibility_score":80,'
@@ -280,6 +314,9 @@ class VitmusProtocol(gl.Contract):
                 "Verified is only valid if the evidence strongly and directly "
                 "supports the claim.\n"
                 "Contradicted is only valid if the evidence conflicts with the claim.\n"
+                "The assessment must be grounded in the fetched page content, not "
+                "just the submitter's notes — if notes and fetched content disagree, "
+                "the fetched content must win.\n"
                 "The status, scores, and reasoning must be a reasonable, defensible "
                 "assessment of the claim given only the listed evidence. Minor "
                 "differences of judgment are acceptable."
